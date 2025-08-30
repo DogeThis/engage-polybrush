@@ -20,6 +20,13 @@ namespace UnityEditor.Polybrush
             Alpha,  // AlbedoMap3
             Eraser  // Clear all (shows AlbedoMap4)
         }
+        
+        public enum SaveMode
+        {
+            Manual,         // Never auto-save
+            EveryStroke,    // Save after each stroke
+            OnIdle          // Save after idle time
+        }
 
         class EditableObjectData
         {
@@ -35,26 +42,20 @@ namespace UnityEditor.Polybrush
         }
 
         // Painting settings
-        [SerializeField] internal PaintMode paintMode = PaintMode.Brush;
         [SerializeField] internal ChannelMode currentChannel = ChannelMode.Red;
         [SerializeField] float brushSize = 1.0f;
         [SerializeField] float brushStrength = 1.0f;
         [SerializeField] float brushHardness = 1.0f;
         [SerializeField] AnimationCurve brushFalloff = AnimationCurve.EaseInOut(0, 1, 1, 0);
-        [SerializeField] bool autoSave = true;
-
+        [SerializeField] SaveMode saveMode = SaveMode.EveryStroke;
+        [SerializeField] float idleSaveTime = 2.0f; // seconds to wait before saving on idle
+        
         Dictionary<EditableObject, EditableObjectData> m_EditableObjectsData = new Dictionary<EditableObject, EditableObjectData>();
-
-        // Temp vars for fill mode
-        PolyEdge[] m_FillModeEdges = new PolyEdge[3];
-        List<int> m_FillModeAdjacentTriangles = null;
-
-        internal GUIContent[] modeIcons = new GUIContent[]
-        {
-            new GUIContent("Brush", "Brush"),
-            new GUIContent("Fill", "Fill"),
-            new GUIContent("Flood", "Flood")
-        };
+        
+        // Idle save tracking
+        float m_LastStrokeTime = 0f;  // Time when last stroke finished
+        float m_LastSaveTime = 0f;     // Time when last save occurred
+        bool m_HasUnsavedChanges = false;
 
         internal override string UndoMessage { get { return "Texture Mask Paint"; } }
         protected override string ModeSettingsHeader { get { return "Texture Mask Paint Settings"; } }
@@ -63,10 +64,15 @@ namespace UnityEditor.Polybrush
         internal override void OnEnable()
         {
             base.OnEnable();
+            // Subscribe to editor update for idle save checking
+            EditorApplication.update += CheckIdleSave;
         }
 
         internal override void OnDisable()
         {
+            // Unsubscribe from editor update
+            EditorApplication.update -= CheckIdleSave;
+            
             // Save any pending changes and clean up material property blocks
             foreach (var kvp in m_EditableObjectsData)
             {
@@ -90,31 +96,47 @@ namespace UnityEditor.Polybrush
 
         internal override bool SetDefaultSettings()
         {
-            paintMode = PaintMode.Brush;
             currentChannel = ChannelMode.Red;
             brushSize = 1.0f;
             brushStrength = 1.0f;
             brushHardness = 1.0f;
             brushFalloff = AnimationCurve.EaseInOut(0, 1, 1, 0);
-            autoSave = true;
+            saveMode = SaveMode.EveryStroke;
+            idleSaveTime = 2.0f;
             return true;
+        }
+        
+        void CheckIdleSave()
+        {
+            // Check for idle save - save after X seconds since last stroke completed
+            if (saveMode == SaveMode.OnIdle && m_HasUnsavedChanges)
+            {
+                float timeSinceLastStroke = Time.realtimeSinceStartup - m_LastStrokeTime;
+                if (timeSinceLastStroke >= idleSaveTime)
+                {
+                    SaveAllTextures();
+                    m_LastSaveTime = Time.realtimeSinceStartup;
+                    // Force a repaint to update the UI
+                    SceneView.RepaintAll();
+                    Debug.Log($"Auto-saved texture after {idleSaveTime:F1} seconds of idle time");
+                }
+            }
         }
 
         internal override void DrawGUI(BrushSettings brushSettings)
         {
             base.DrawGUI(brushSettings);
+            
+            // Check for Ctrl+S
+            Event e = Event.current;
+            if (e.type == EventType.KeyDown && e.control && e.keyCode == KeyCode.S)
+            {
+                SaveAllTextures();
+                e.Use();
+            }
 
             EditorGUILayout.Space();
             EditorGUILayout.LabelField("Texture Mask Painting", EditorStyles.boldLabel);
-
-            // Paint mode selection
-            using (new GUILayout.HorizontalScope())
-            {
-                GUILayout.FlexibleSpace();
-                paintMode = (PaintMode)GUILayout.Toolbar((int)paintMode, modeIcons, GUILayout.Width(150));
-                GUILayout.FlexibleSpace();
-            }
-
             EditorGUILayout.Space();
 
             // Get current target data if available
@@ -146,13 +168,25 @@ namespace UnityEditor.Polybrush
             
             EditorGUILayout.LabelField("Brush Falloff");
             brushFalloff = EditorGUILayout.CurveField(brushFalloff, Color.white, new Rect(0, 0, 1, 1));
+            
+            EditorGUILayout.HelpBox("Hold Ctrl while painting to erase the selected channel", MessageType.Info);
 
             EditorGUILayout.Space();
 
-            // Options
-            autoSave = EditorGUILayout.Toggle("Auto-Save", autoSave);
+            // Save options
+            EditorGUILayout.LabelField("Save Options", EditorStyles.boldLabel);
+            saveMode = (SaveMode)EditorGUILayout.EnumPopup("Save Mode", saveMode);
             
-            EditorGUILayout.HelpBox("Hold Ctrl to erase the selected channel", MessageType.Info);
+            if (saveMode == SaveMode.OnIdle)
+            {
+                idleSaveTime = EditorGUILayout.Slider("Save after (seconds)", idleSaveTime, 0.5f, 10f);
+                EditorGUILayout.HelpBox($"Will auto-save {idleSaveTime:F1} seconds after last stroke", MessageType.None);
+            }
+            
+            if (m_HasUnsavedChanges)
+            {
+                EditorGUILayout.HelpBox("Unsaved changes pending", MessageType.Warning);
+            }
 
             // Actions
             EditorGUILayout.Space();
@@ -260,34 +294,46 @@ namespace UnityEditor.Polybrush
                 return;
 
             EditableObjectData data;
+            bool isNewData = false;
             if (!m_EditableObjectsData.TryGetValue(target, out data))
             {
                 data = new EditableObjectData();
                 m_EditableObjectsData.Add(target, data);
+                isNewData = true;
             }
 
-            // Get the material and check if it's MapBlend
-            MeshRenderer mr = target.gameObjectAttached.GetComponent<MeshRenderer>();
-            if (mr != null && mr.sharedMaterial != null)
+            // Only reload textures if this is a new object or textures aren't loaded yet
+            // This prevents reloading during save operations
+            if (isNewData || data.EditableTexture == null)
             {
-                Material mat = mr.sharedMaterial;
-                data.TargetMaterial = mat;
-                data.IsMapBlendShader = mat.shader.name == "CustomRP/Map/MapBlend";
-
-                if (data.IsMapBlendShader)
+                // Get the material and check if it's MapBlend
+                MeshRenderer mr = target.gameObjectAttached.GetComponent<MeshRenderer>();
+                if (mr != null && mr.sharedMaterial != null)
                 {
-                    // Load textures from material
-                    LoadTexturesFromMaterial(data, mat);
-                    
-                    // Setup triangle lookup for fill mode
-                    data.TriangleLookup = PolyMeshUtility.GetAdjacentTriangles(target.editMesh);
-                    
-                    // Apply the current texture to the preview
-                    if (data.EditableTexture != null)
+                    Material mat = mr.sharedMaterial;
+                    data.TargetMaterial = mat;
+                    data.IsMapBlendShader = mat.shader.name == "CustomRP/Map/MapBlend";
+
+                    if (data.IsMapBlendShader)
                     {
-                        UpdateMaterialPreview(data);
+                        // Load textures from material
+                        LoadTexturesFromMaterial(data, mat);
+                        
+                        // Setup triangle lookup for fill mode
+                        data.TriangleLookup = PolyMeshUtility.GetAdjacentTriangles(target.editMesh);
+                        
+                        // Apply the current texture to the preview
+                        if (data.EditableTexture != null)
+                        {
+                            UpdateMaterialPreview(data);
+                        }
                     }
                 }
+            }
+            else
+            {
+                // Just update the preview if textures are already loaded
+                UpdateMaterialPreview(data);
             }
         }
 
@@ -440,40 +486,6 @@ namespace UnityEditor.Polybrush
             targetTexture.Apply();
         }
 
-        void FloodFillTexture(EditableObjectData data, bool invert, bool usePreview = false)
-        {
-            Texture2D targetTexture = usePreview ? data.PreviewTexture : data.EditableTexture;
-            if (targetTexture == null) return;
-            
-            Color fillColor = invert ? Color.clear : GetChannelColor();
-            Color[] pixels = new Color[targetTexture.width * targetTexture.height];
-            for (int i = 0; i < pixels.Length; i++)
-            {
-                pixels[i] = fillColor;
-            }
-            targetTexture.SetPixels(pixels);
-            targetTexture.Apply();
-        }
-
-        void FillTriangles(BrushTarget target, EditableObjectData data, BrushSettings settings, bool invert, bool usePreview = false)
-        {
-            // TODO: Implement triangle fill mode
-            // This would fill specific triangles based on the raycast hit
-            // For now, just use brush mode
-            PaintBrush(target, data, settings, invert, usePreview);
-        }
-
-        Color GetChannelColor()
-        {
-            switch (currentChannel)
-            {
-                case ChannelMode.Red: return new Color(1, 0, 0, 0);
-                case ChannelMode.Green: return new Color(0, 1, 0, 0);
-                case ChannelMode.Blue: return new Color(0, 0, 1, 0);
-                case ChannelMode.Alpha: return new Color(0, 0, 0, 1);
-                default: return Color.clear;
-            }
-        }
 
         Vector2 GetUVAtHitPoint(EditableObject editableObject, PolyRaycastHit hit)
         {
@@ -559,10 +571,11 @@ namespace UnityEditor.Polybrush
 
             if (m_EditableObjectsData.TryGetValue(target, out EditableObjectData data))
             {
-                // Auto-save if enabled
-                if (autoSave && data.EditableTexture != null)
+                // Save if there are unsaved changes and save mode is not Manual
+                if (m_HasUnsavedChanges && saveMode != SaveMode.Manual && data.EditableTexture != null)
                 {
                     SaveTextureToAsset(data);
+                    m_HasUnsavedChanges = false;
                 }
 
                 // Don't clear the MaterialPropertyBlock - keep showing the edited texture
@@ -600,21 +613,8 @@ namespace UnityEditor.Polybrush
 
             bool invert = settings.isUserHoldingControl;
             
-            // Apply painting to PREVIEW texture only
-            switch (paintMode)
-            {
-                case PaintMode.Flood:
-                    FloodFillTexture(data, invert, true); // true = use preview
-                    break;
-                    
-                case PaintMode.Fill:
-                    FillTriangles(target, data, settings, invert, true);
-                    break;
-                    
-                default: // Brush mode
-                    PaintBrush(target, data, settings, invert, true);
-                    break;
-            }
+            // Apply painting to PREVIEW texture only (always brush mode now)
+            PaintBrush(target, data, settings, invert, true);
 
             // Update material preview with preview texture
             UpdateMaterialPreview(data, true);
@@ -638,11 +638,18 @@ namespace UnityEditor.Polybrush
                 data.EditableTexture.SetPixels(previewPixels);
                 data.EditableTexture.Apply();
                 
-                // Auto-save if enabled
-                if (autoSave)
+                // Mark as having unsaved changes and record stroke completion time
+                m_HasUnsavedChanges = true;
+                m_LastStrokeTime = Time.realtimeSinceStartup;
+                
+                // Handle save based on mode
+                if (saveMode == SaveMode.EveryStroke)
                 {
                     SaveTextureToAsset(data);
+                    m_HasUnsavedChanges = false;
+                    m_LastSaveTime = Time.realtimeSinceStartup;
                 }
+                // For OnIdle mode, we'll handle saving in DrawGUI update
                 
                 // Update material with final texture
                 UpdateMaterialPreview(data, false);
@@ -653,6 +660,19 @@ namespace UnityEditor.Polybrush
             base.OnBrushFinishApply(target, settings);
         }
 
+        void SaveAllTextures()
+        {
+            foreach (var kvp in m_EditableObjectsData)
+            {
+                if (kvp.Value.EditableTexture != null)
+                {
+                    SaveTextureToAsset(kvp.Value);
+                }
+            }
+            m_HasUnsavedChanges = false;
+            m_LastSaveTime = Time.realtimeSinceStartup;
+        }
+        
         void SaveTextureToAsset(EditableObjectData data)
         {
             if (data.EditableTexture == null)
@@ -687,11 +707,14 @@ namespace UnityEditor.Polybrush
                     if (needsReimport) importer.SaveAndReimport();
                 }
                 
-                // Reload and update material
-                data.MaskTexture = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+                // Don't reload the texture - just refresh the asset database
+                // This avoids triggering callbacks that might reload our textures
+                AssetDatabase.Refresh();
+                
+                // The material already has the correct texture reference
+                // Just mark it as dirty so it saves properly
                 if (data.TargetMaterial != null)
                 {
-                    data.TargetMaterial.SetTexture("_MaskMap", data.MaskTexture);
                     EditorUtility.SetDirty(data.TargetMaterial);
                 }
                 
