@@ -27,7 +27,6 @@ namespace UnityEditor.Polybrush
             public Texture2D MaskTexture;
             public Texture2D EditableTexture;
             public Texture2D PreviewTexture; // For real-time preview during stroke
-            public Color[] UndoPixelBuffer; // Store texture state for undo
             public Texture2D[] AlbedoTextures = new Texture2D[5];
             public string MaskTexturePath;
             public bool IsMapBlendShader;
@@ -43,10 +42,8 @@ namespace UnityEditor.Polybrush
         [SerializeField] float brushHardness = 1.0f;
         [SerializeField] AnimationCurve brushFalloff = AnimationCurve.EaseInOut(0, 1, 1, 0);
         [SerializeField] bool autoSave = true;
-        [SerializeField] bool eraseSelectedOnly = false;
 
         Dictionary<EditableObject, EditableObjectData> m_EditableObjectsData = new Dictionary<EditableObject, EditableObjectData>();
-        TextureMaskUndoData m_UndoData;
 
         // Temp vars for fill mode
         PolyEdge[] m_FillModeEdges = new PolyEdge[3];
@@ -66,31 +63,26 @@ namespace UnityEditor.Polybrush
         internal override void OnEnable()
         {
             base.OnEnable();
-            
-            // Create undo data object if it doesn't exist
-            if (m_UndoData == null)
-            {
-                m_UndoData = ScriptableObject.CreateInstance<TextureMaskUndoData>();
-                m_UndoData.hideFlags = HideFlags.HideAndDontSave;
-            }
         }
 
         internal override void OnDisable()
         {
-            // Save any pending changes
+            // Save any pending changes and clean up material property blocks
             foreach (var kvp in m_EditableObjectsData)
             {
                 if (kvp.Value.EditableTexture != null)
                 {
                     SaveTextureToAsset(kvp.Value);
                 }
-            }
-            
-            // Clean up undo data
-            if (m_UndoData != null)
-            {
-                DestroyImmediate(m_UndoData);
-                m_UndoData = null;
+                
+                // Clear material property blocks when disabling the tool
+                MeshRenderer mr = kvp.Key.gameObjectAttached.GetComponent<MeshRenderer>();
+                if (mr != null)
+                {
+                    MaterialPropertyBlock props = new MaterialPropertyBlock();
+                    props.Clear();
+                    mr.SetPropertyBlock(props);
+                }
             }
             
             base.OnDisable();
@@ -159,10 +151,8 @@ namespace UnityEditor.Polybrush
 
             // Options
             autoSave = EditorGUILayout.Toggle("Auto-Save", autoSave);
-            if (currentChannel != ChannelMode.Eraser)
-            {
-                eraseSelectedOnly = EditorGUILayout.Toggle("Erase Selected Channel", eraseSelectedOnly);
-            }
+            
+            EditorGUILayout.HelpBox("Hold Ctrl to erase the selected channel", MessageType.Info);
 
             // Actions
             EditorGUILayout.Space();
@@ -291,6 +281,12 @@ namespace UnityEditor.Polybrush
                     
                     // Setup triangle lookup for fill mode
                     data.TriangleLookup = PolyMeshUtility.GetAdjacentTriangles(target.editMesh);
+                    
+                    // Apply the current texture to the preview
+                    if (data.EditableTexture != null)
+                    {
+                        UpdateMaterialPreview(data);
+                    }
                 }
             }
         }
@@ -391,9 +387,14 @@ namespace UnityEditor.Polybrush
                         int pixelIndex = (y - minY) * (maxX - minX + 1) + (x - minX);
                         Color currentColor = pixels[pixelIndex];
                         
-                        if (invert || eraseSelectedOnly)
+                        if (currentChannel == ChannelMode.Eraser)
                         {
-                            // Erase mode
+                            // Eraser mode always clears all channels
+                            currentColor = Color.Lerp(currentColor, Color.clear, paintStrength);
+                        }
+                        else if (invert)
+                        {
+                            // Control key held - erase the selected channel only
                             switch (currentChannel)
                             {
                                 case ChannelMode.Red:
@@ -408,14 +409,11 @@ namespace UnityEditor.Polybrush
                                 case ChannelMode.Alpha:
                                     currentColor.a = Mathf.Lerp(currentColor.a, 0f, paintStrength);
                                     break;
-                                case ChannelMode.Eraser:
-                                    currentColor = Color.Lerp(currentColor, Color.clear, paintStrength);
-                                    break;
                             }
                         }
                         else
                         {
-                            // Paint mode
+                            // Normal paint mode - add to the selected channel
                             switch (currentChannel)
                             {
                                 case ChannelMode.Red:
@@ -429,9 +427,6 @@ namespace UnityEditor.Polybrush
                                     break;
                                 case ChannelMode.Alpha:
                                     currentColor.a = Mathf.Lerp(currentColor.a, 1f, paintStrength);
-                                    break;
-                                case ChannelMode.Eraser:
-                                    currentColor = Color.Lerp(currentColor, Color.clear, paintStrength);
                                     break;
                             }
                         }
@@ -570,31 +565,15 @@ namespace UnityEditor.Polybrush
                     SaveTextureToAsset(data);
                 }
 
-                // Clear the material property block preview
-                MeshRenderer mr = target.gameObjectAttached.GetComponent<MeshRenderer>();
-                if (mr != null)
-                {
-                    MaterialPropertyBlock props = new MaterialPropertyBlock();
-                    props.Clear();
-                    mr.SetPropertyBlock(props);
-                }
-
+                // Don't clear the MaterialPropertyBlock - keep showing the edited texture
+                // The preview should persist until we enter a different object or disable the tool
+                
                 m_EditableObjectsData.Remove(target);
             }
         }
 
         internal override void OnBrushBeginApply(BrushTarget target, BrushSettings settings)
         {
-            // Store current texture state for undo BEFORE we start painting
-            if (m_EditableObjectsData.TryGetValue(target.editableObject, out EditableObjectData data))
-            {
-                if (data.EditableTexture != null)
-                {
-                    // Save current state for undo
-                    data.UndoPixelBuffer = data.EditableTexture.GetPixels();
-                }
-            }
-            
             // Register undo at the beginning of a stroke
             RegisterUndo(target);
             base.OnBrushBeginApply(target, settings);
@@ -789,20 +768,64 @@ namespace UnityEditor.Polybrush
             }
         }
         
+        internal override void DrawGizmos(BrushTarget target, BrushSettings settings)
+        {
+            // Change brush color based on mode
+            if (settings.isUserHoldingControl)
+            {
+                // Red color for erase mode when holding Control
+                innerColor = new Color(1f, 0.2f, 0.2f, 0.9f);
+                outerColor = new Color(1f, 0.3f, 0.3f, 0.35f);
+            }
+            else if (currentChannel == ChannelMode.Eraser)
+            {
+                // Dark red for full eraser mode
+                innerColor = new Color(0.8f, 0.1f, 0.1f, 0.9f);
+                outerColor = new Color(0.8f, 0.2f, 0.2f, 0.35f);
+            }
+            else
+            {
+                // Color based on selected channel for paint mode
+                switch (currentChannel)
+                {
+                    case ChannelMode.Red:
+                        innerColor = new Color(1f, 0.3f, 0.3f, 0.9f);
+                        outerColor = new Color(1f, 0.4f, 0.4f, 0.35f);
+                        break;
+                    case ChannelMode.Green:
+                        innerColor = new Color(0.3f, 1f, 0.3f, 0.9f);
+                        outerColor = new Color(0.4f, 1f, 0.4f, 0.35f);
+                        break;
+                    case ChannelMode.Blue:
+                        innerColor = new Color(0.3f, 0.3f, 1f, 0.9f);
+                        outerColor = new Color(0.4f, 0.4f, 1f, 0.35f);
+                        break;
+                    case ChannelMode.Alpha:
+                        innerColor = new Color(0.8f, 0.8f, 0.8f, 0.9f);
+                        outerColor = new Color(0.9f, 0.9f, 0.9f, 0.35f);
+                        break;
+                    default:
+                        // Default color
+                        UpdateBrushGizmosColor();
+                        break;
+                }
+            }
+            
+            // Draw the brush with the appropriate color
+            foreach (PolyRaycastHit hit in target.raycastHits)
+                PolyHandles.DrawBrush(hit.position, hit.normal, settings, target.localToWorldMatrix, innerColor, outerColor);
+        }
+        
         internal override void RegisterUndo(BrushTarget brushTarget)
         {
-            // For texture painting, we register undo on our custom undo data object
+            // For texture painting, we need to register undo on the actual texture asset
             if (!m_EditableObjectsData.TryGetValue(brushTarget.editableObject, out EditableObjectData data))
                 return;
                 
-            if (data.EditableTexture != null && m_UndoData != null)
+            if (data.MaskTexture != null)
             {
-                // Store the current state in our undo data
-                string key = brushTarget.gameObject.GetInstanceID().ToString();
-                m_UndoData.RecordState(key, data.MaskTexturePath, data.EditableTexture);
-                
-                // Register our undo data object with Unity's undo system
-                Undo.RegisterCompleteObjectUndo(m_UndoData, UndoMessage);
+                // Register undo on the actual texture asset
+                Undo.RegisterCompleteObjectUndo(data.MaskTexture, UndoMessage);
             }
             
             base.RegisterUndo(brushTarget);
@@ -810,25 +833,30 @@ namespace UnityEditor.Polybrush
         
         internal override void UndoRedoPerformed(List<GameObject> modified)
         {
-            // When undo/redo happens, restore textures from our undo data
-            if (m_UndoData != null)
+            // When undo/redo happens, reload the textures from the asset
+            foreach (var kvp in m_EditableObjectsData)
             {
-                foreach (var kvp in m_EditableObjectsData)
+                var data = kvp.Value;
+                
+                // Reload from the mask texture asset (which Unity has restored via undo)
+                if (data.MaskTexture != null)
                 {
-                    var data = kvp.Value;
-                    string key = kvp.Key.gameObjectAttached.GetInstanceID().ToString();
+                    Color[] pixels = data.MaskTexture.GetPixels();
                     
-                    // Restore the texture state from undo data
-                    m_UndoData.RestoreState(key, data.EditableTexture, data.PreviewTexture);
+                    if (data.EditableTexture != null)
+                    {
+                        data.EditableTexture.SetPixels(pixels);
+                        data.EditableTexture.Apply();
+                    }
+                    
+                    if (data.PreviewTexture != null)
+                    {
+                        data.PreviewTexture.SetPixels(pixels);
+                        data.PreviewTexture.Apply();
+                    }
                     
                     // Update the material preview
                     UpdateMaterialPreview(data);
-                    
-                    // If auto-save is on, save the restored state
-                    if (autoSave && data.EditableTexture != null)
-                    {
-                        SaveTextureToAsset(data);
-                    }
                 }
             }
             
