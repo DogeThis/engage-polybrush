@@ -39,6 +39,7 @@ namespace UnityEditor.Polybrush
             public bool IsMapBlendShader;
             public bool IsStrokeInProgress;
             public Dictionary<PolyEdge, List<int>> TriangleLookup;
+            public TexturePaintUndoRecord UndoRecord; // For tracking undo/redo
         }
 
         // Painting settings
@@ -54,7 +55,7 @@ namespace UnityEditor.Polybrush
         bool m_HasUnsavedChanges = false;
 
         internal override string UndoMessage { get { return "Texture Mask Paint"; } }
-        protected override string ModeSettingsHeader { get { return "Texture Mask Paint Settings"; } }
+        protected override string ModeSettingsHeader { get { return ""; } }
         protected override string DocsLink { get { return ""; } }
 
         internal override void OnEnable()
@@ -69,7 +70,7 @@ namespace UnityEditor.Polybrush
             // Unsubscribe from editor update
             EditorApplication.update -= CheckIdleSave;
             
-            // Save any pending changes and clean up material property blocks
+            // Save any pending changes and clean up
             foreach (var kvp in m_EditableObjectsData)
             {
                 if (kvp.Value.EditableTexture != null)
@@ -84,6 +85,12 @@ namespace UnityEditor.Polybrush
                     MaterialPropertyBlock props = new MaterialPropertyBlock();
                     props.Clear();
                     mr.SetPropertyBlock(props);
+                }
+                
+                // Clean up undo record
+                if (kvp.Value.UndoRecord != null)
+                {
+                    DestroyImmediate(kvp.Value.UndoRecord);
                 }
             }
             
@@ -127,8 +134,6 @@ namespace UnityEditor.Polybrush
                 e.Use();
             }
 
-            EditorGUILayout.Space();
-            EditorGUILayout.LabelField("Texture Mask Painting", EditorStyles.boldLabel);
             EditorGUILayout.Space();
 
             // Get current target data if available
@@ -175,20 +180,11 @@ namespace UnityEditor.Polybrush
             EditorGUILayout.Space();
             if (currentData != null && currentData.EditableTexture != null)
             {
-                EditorGUILayout.BeginHorizontal();
-                
                 if (GUILayout.Button("Save Texture", GUILayout.Height(30)))
                 {
                     SaveTextureToAsset(currentData);
                     m_HasUnsavedChanges = false;
                 }
-                
-                if (GUILayout.Button("Clear Texture", GUILayout.Height(30)))
-                {
-                    ClearTexture(currentData);
-                }
-                
-                EditorGUILayout.EndHorizontal();
 
                 if (currentData.MaskTexture == null)
                 {
@@ -204,14 +200,16 @@ namespace UnityEditor.Polybrush
         {
             const int buttonSize = 64;
             const int buttonsPerRow = 3;
+            const int buttonSpacing = 5;
+            const int labelHeight = 20;
             
             var textureOptions = new (Texture2D tex, ChannelMode mode, string label, Color tint)[]
             {
-                (data.AlbedoTextures[0], ChannelMode.Red, "Texture 0\n(Red)", Color.red),
-                (data.AlbedoTextures[1], ChannelMode.Green, "Texture 1\n(Green)", Color.green),
-                (data.AlbedoTextures[2], ChannelMode.Blue, "Texture 2\n(Blue)", Color.blue),
-                (data.AlbedoTextures[3], ChannelMode.Alpha, "Texture 3\n(Alpha)", Color.white),
-                (data.AlbedoTextures[4], ChannelMode.Eraser, "Base/Erase\n(Default)", Color.gray)
+                (data.AlbedoTextures[0], ChannelMode.Red, "Texture 0", Color.red),
+                (data.AlbedoTextures[1], ChannelMode.Green, "Texture 1", Color.green),
+                (data.AlbedoTextures[2], ChannelMode.Blue, "Texture 2", Color.blue),
+                (data.AlbedoTextures[3], ChannelMode.Alpha, "Texture 3", Color.white),
+                (data.AlbedoTextures[4], ChannelMode.Eraser, "Base/Erase", Color.gray)
             };
 
             GUIStyle textureButtonStyle = new GUIStyle(GUI.skin.button);
@@ -230,7 +228,7 @@ namespace UnityEditor.Polybrush
                 GUI.backgroundColor = isSelected ? option.tint : Color.white;
                 
                 if (GUILayout.Button(new GUIContent(), textureButtonStyle, 
-                    GUILayout.Width(buttonSize + 10), GUILayout.Height(buttonSize + 20)))
+                    GUILayout.Width(buttonSize + buttonSpacing * 2), GUILayout.Height(buttonSize + labelHeight)))
                 {
                     currentChannel = option.mode;
                 }
@@ -238,7 +236,7 @@ namespace UnityEditor.Polybrush
                 Rect buttonRect = GUILayoutUtility.GetLastRect();
                 
                 // Draw texture preview or placeholder
-                Rect textureRect = new Rect(buttonRect.x + 5, buttonRect.y + 5, buttonSize, buttonSize);
+                Rect textureRect = new Rect(buttonRect.x + buttonSpacing, buttonRect.y + buttonSpacing, buttonSize, buttonSize);
                 if (option.tex != null)
                 {
                     GUI.DrawTexture(textureRect, option.tex, ScaleMode.ScaleToFit);
@@ -253,12 +251,13 @@ namespace UnityEditor.Polybrush
                     });
                 }
                 
-                // Draw label
-                Rect labelRect = new Rect(buttonRect.x, buttonRect.y + buttonSize + 5, buttonRect.width, 15);
+                // Draw label with more space
+                Rect labelRect = new Rect(buttonRect.x, buttonRect.y + buttonSize + buttonSpacing * 2, buttonRect.width, labelHeight - buttonSpacing);
                 GUI.Label(labelRect, option.label, new GUIStyle(EditorStyles.miniLabel) 
                 { 
                     alignment = TextAnchor.UpperCenter,
-                    fontSize = 9
+                    fontSize = 10,
+                    wordWrap = true
                 });
                 
                 if ((i + 1) % buttonsPerRow == 0 || i == textureOptions.Length - 1)
@@ -345,6 +344,10 @@ namespace UnityEditor.Polybrush
                     data.PreviewTexture.name = data.MaskTexture.name + "_preview";
                     data.PreviewTexture.SetPixels(pixels);
                     data.PreviewTexture.Apply();
+                    
+                    // Create undo record for this texture
+                    data.UndoRecord = ScriptableObject.CreateInstance<TexturePaintUndoRecord>();
+                    data.UndoRecord.hideFlags = HideFlags.HideAndDontSave;
                 }
                 else
                 {
@@ -569,6 +572,12 @@ namespace UnityEditor.Polybrush
 
                 // Don't clear the MaterialPropertyBlock - keep showing the edited texture
                 // The preview should persist until we enter a different object or disable the tool
+                
+                // Clean up undo record
+                if (data.UndoRecord != null)
+                {
+                    DestroyImmediate(data.UndoRecord);
+                }
                 
                 m_EditableObjectsData.Remove(target);
             }
@@ -830,14 +839,17 @@ namespace UnityEditor.Polybrush
         
         internal override void RegisterUndo(BrushTarget brushTarget)
         {
-            // For texture painting, we need to register undo on the actual texture asset
+            // Register undo on the in-memory editable texture using our undo record
             if (!m_EditableObjectsData.TryGetValue(brushTarget.editableObject, out EditableObjectData data))
                 return;
                 
-            if (data.MaskTexture != null)
+            if (data.EditableTexture != null && data.UndoRecord != null)
             {
-                // Register undo on the actual texture asset
-                Undo.RegisterCompleteObjectUndo(data.MaskTexture, UndoMessage);
+                // Record the current state before the stroke
+                data.UndoRecord.RecordState(data.EditableTexture);
+                
+                // Register the undo record with Unity's undo system
+                Undo.RegisterCompleteObjectUndo(data.UndoRecord, UndoMessage);
             }
             
             base.RegisterUndo(brushTarget);
@@ -845,30 +857,32 @@ namespace UnityEditor.Polybrush
         
         internal override void UndoRedoPerformed(List<GameObject> modified)
         {
-            // When undo/redo happens, reload the textures from the asset
+            // When undo/redo happens, restore textures from the undo record
             foreach (var kvp in m_EditableObjectsData)
             {
                 var data = kvp.Value;
                 
-                // Reload from the mask texture asset (which Unity has restored via undo)
-                if (data.MaskTexture != null)
+                // Restore from the undo record (which Unity has modified via undo/redo)
+                if (data.UndoRecord != null && data.EditableTexture != null)
                 {
-                    Color[] pixels = data.MaskTexture.GetPixels();
+                    data.UndoRecord.RestoreState(data.EditableTexture);
                     
-                    if (data.EditableTexture != null)
-                    {
-                        data.EditableTexture.SetPixels(pixels);
-                        data.EditableTexture.Apply();
-                    }
-                    
+                    // Also update preview texture to match
                     if (data.PreviewTexture != null)
                     {
-                        data.PreviewTexture.SetPixels(pixels);
+                        data.PreviewTexture.SetPixels(data.EditableTexture.GetPixels());
                         data.PreviewTexture.Apply();
                     }
                     
                     // Update the material preview
                     UpdateMaterialPreview(data);
+                    
+                    // Mark as having unsaved changes and reset the timer
+                    m_HasUnsavedChanges = true;
+                    m_LastStrokeTime = Time.realtimeSinceStartup;
+                    
+                    // If we're in OnIdle mode, this will trigger a save after the idle time
+                    // For other modes, the user needs to manually save or paint another stroke
                 }
             }
             
