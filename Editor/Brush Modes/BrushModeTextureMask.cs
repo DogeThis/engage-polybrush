@@ -43,10 +43,6 @@ namespace UnityEditor.Polybrush
 
         // Painting settings
         [SerializeField] internal ChannelMode currentChannel = ChannelMode.Red;
-        [SerializeField] float brushSize = 1.0f;
-        [SerializeField] float brushStrength = 1.0f;
-        [SerializeField] float brushHardness = 1.0f;
-        [SerializeField] AnimationCurve brushFalloff = AnimationCurve.EaseInOut(0, 1, 1, 0);
         [SerializeField] SaveMode saveMode = SaveMode.EveryStroke;
         [SerializeField] float idleSaveTime = 2.0f; // seconds to wait before saving on idle
         
@@ -97,10 +93,6 @@ namespace UnityEditor.Polybrush
         internal override bool SetDefaultSettings()
         {
             currentChannel = ChannelMode.Red;
-            brushSize = 1.0f;
-            brushStrength = 1.0f;
-            brushHardness = 1.0f;
-            brushFalloff = AnimationCurve.EaseInOut(0, 1, 1, 0);
             saveMode = SaveMode.EveryStroke;
             idleSaveTime = 2.0f;
             return true;
@@ -159,15 +151,6 @@ namespace UnityEditor.Polybrush
             }
 
             EditorGUILayout.Space();
-
-            // Brush settings
-            EditorGUILayout.LabelField("Brush Settings", EditorStyles.boldLabel);
-            brushSize = EditorGUILayout.Slider("Brush Size", brushSize, 0.1f, 10.0f);
-            brushStrength = EditorGUILayout.Slider("Brush Strength", brushStrength, 0.01f, 1.0f);
-            brushHardness = EditorGUILayout.Slider("Brush Hardness", brushHardness, 0.25f, 4.0f);
-            
-            EditorGUILayout.LabelField("Brush Falloff");
-            brushFalloff = EditorGUILayout.CurveField(brushFalloff, Color.white, new Rect(0, 0, 1, 1));
             
             EditorGUILayout.HelpBox("Hold Ctrl while painting to erase the selected channel", MessageType.Info);
 
@@ -197,6 +180,7 @@ namespace UnityEditor.Polybrush
                 if (GUILayout.Button("Save Texture", GUILayout.Height(30)))
                 {
                     SaveTextureToAsset(currentData);
+                    m_HasUnsavedChanges = false;
                 }
                 
                 if (GUILayout.Button("Clear Texture", GUILayout.Height(30)))
@@ -395,11 +379,11 @@ namespace UnityEditor.Polybrush
                 Vector2 uv = GetUVAtHitPoint(target.editableObject, hit);
                 
                 // Paint at this UV
-                PaintAtUV(data, uv, invert, usePreview);
+                PaintAtUV(data, uv, settings, invert, usePreview);
             }
         }
 
-        void PaintAtUV(EditableObjectData data, Vector2 uv, bool invert, bool usePreview = false)
+        void PaintAtUV(EditableObjectData data, Vector2 uv, BrushSettings settings, bool invert, bool usePreview = false)
         {
             Texture2D targetTexture = usePreview ? data.PreviewTexture : data.EditableTexture;
             if (targetTexture == null) return;
@@ -407,8 +391,8 @@ namespace UnityEditor.Polybrush
             int centerX = Mathf.RoundToInt(uv.x * targetTexture.width);
             int centerY = Mathf.RoundToInt(uv.y * targetTexture.height);
             
-            // Brush radius in pixels
-            int brushRadius = Mathf.RoundToInt(brushSize * targetTexture.width * 0.01f);
+            // Brush radius in pixels - use radius from BrushSettings
+            int brushRadius = Mathf.RoundToInt(settings.radius * targetTexture.width * 0.01f);
             
             int minX = Mathf.Max(0, centerX - brushRadius);
             int maxX = Mathf.Min(targetTexture.width - 1, centerX + brushRadius);
@@ -425,10 +409,15 @@ namespace UnityEditor.Polybrush
                     
                     if (distance <= brushRadius)
                     {
-                        float normalizedDistance = distance / brushRadius;
-                        float shapedDistance = Mathf.Pow(normalizedDistance, 1f / brushHardness);
-                        float falloffValue = brushFalloff.Evaluate(Mathf.Clamp01(shapedDistance));
-                        float paintStrength = brushStrength * falloffValue;
+                        // Calculate falloff magnitude for inner/outer radius
+                        // When falloff = 0, all falloff. When falloff = 1, no falloff (full strength to edge)
+                        float falloffMag = Mathf.Max(brushRadius - brushRadius * settings.falloff, 0.00001f);
+                        
+                        // Calculate weight based on distance and falloff settings
+                        float delta = brushRadius - distance;
+                        float normalizedFalloff = 1f - Mathf.Clamp(delta / falloffMag, 0f, 1f);
+                        float falloffValue = settings.falloffCurve.Evaluate(Mathf.Clamp01(normalizedFalloff));
+                        float paintStrength = settings.strength * falloffValue;
                         
                         int pixelIndex = (y - minY) * (maxX - minX + 1) + (x - minX);
                         Color currentColor = pixels[pixelIndex];
